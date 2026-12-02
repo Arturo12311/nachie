@@ -131,7 +131,7 @@ def check_pay_orders(page, webhook: str, state_file: str) -> str:
         for _, r in new:
             bits = [b for b in (r["order"], r["total"], ("placed " + r["date"]) if r["date"] else "", r["status"]) if b]
             lines.append("• " + " · ".join(bits))
-        lines.append("Pay: " + new[0][1]["url"])
+        lines.append("Pay: <" + new[0][1]["url"] + ">")
         discord_alert(webhook, "\n".join(lines)[:1900])
         for key, _ in new:
             notified[key] = ts()
@@ -224,6 +224,80 @@ def is_login_gate(page) -> bool:
         return False
 
 
+LAST_REST = {"url": "", "data": None}
+
+
+def _get_json(page, url: str):
+    r = page.context.request.get(url, headers={"accept": "application/json, text/plain, */*", "referer": PRODUCTS_URL},
+                                 timeout=DEFAULT_TIMEOUT_MS)
+    return r.json()
+
+
+def _collect(found: dict, data) -> None:
+    for it in (data or {}).get("products") or []:
+        if isinstance(it, dict) and it.get("id") is not None:
+            found[str(it["id"])] = {"name": " ".join(str(it.get("name") or "").split()), "sku": str(it.get("sku") or "")}
+
+
+def fetch_all_products(page, expected_total: int):
+    """Full product list {id: {name, sku}}, or None unless it adds up to exactly the site's own total."""
+    base, first = LAST_REST["url"], LAST_REST["data"]
+    if not base or not isinstance(first, dict):
+        return None
+    sep = "&" if "?" in base else "?"
+    try:
+        pages = int(first.get("x-wp-totalpages") or 1)
+    except Exception:
+        pages = 1
+    attempts = [("first", None)] if pages <= 1 else [("per_page", None), ("page", 1), ("page", 0), ("paged", 1)]
+    for name, start in attempts:
+        found: dict = {}
+        try:
+            if name == "first":
+                _collect(found, first)
+            elif name == "per_page":
+                _collect(found, _get_json(page, f"{base}{sep}per_page=500"))
+            else:
+                for n in range(start, start + pages):
+                    _collect(found, _get_json(page, f"{base}{sep}{name}={n}"))
+        except Exception as e:
+            log(f"products list attempt '{name}' failed: {str(e).splitlines()[0][:120]}")
+            continue
+        if len(found) == expected_total:
+            return found
+    return None
+
+
+def product_changes(page, webhook: str, state_file: str, last, cur: int) -> bool:
+    """Posts which products were added / removed. True if it sent the alert (so the plain count alert is skipped)."""
+    new = fetch_all_products(page, cur)
+    if new is None:
+        log("products: full list unavailable this cycle - count alert only")
+        return False
+    old = load_state(state_file).get("products")
+    if not isinstance(old, dict):
+        save_state(state_file, products=new)
+        log(f"products: baseline saved, {len(new)} tracked")
+        return False
+    added = sorted((new[k] for k in new if k not in old), key=lambda p: p["name"])
+    removed = sorted((old[k] for k in old if k not in new), key=lambda p: p["name"])
+    if not added and not removed:
+        log(f"products: {len(new)} tracked, no change")
+        return False
+    bits = ([f"{len(added)} added"] if added else []) + ([f"{len(removed)} removed"] if removed else [])
+    count = f"Products {len(old)} → {len(new)}" if len(old) != len(new) else f"Products {len(new)}"
+    lines = [f"@everyone {'🟢' if added else '🔴'} Echo — {', '.join(bits)} ({count})"]
+    for title, items in (("Added", added), ("Removed", removed)):
+        if items:
+            lines += ["", title] + [f"• {p['name']}" for p in items[:15]]
+            if len(items) > 15:
+                lines.append(f"…and {len(items) - 15} more")
+    discord_alert(webhook, "\n".join(lines)[:1900])
+    save_state(state_file, products=new)
+    log(f"products: +{len(added)} -{len(removed)} sent ({len(new)} tracked)")
+    return True
+
+
 def is_rest_products_response(resp) -> bool:
     try:
         return REST_PRODUCTS_PATH in resp.url and resp.status == 200
@@ -272,6 +346,7 @@ def fetch_records_total(page, username: str, password: str) -> int:
                     f"Keys: {list(data.keys())[:20]} body_preview={body[:500]!r}"
                 )
 
+            LAST_REST["url"], LAST_REST["data"] = resp.url, data
             total = data.get("x-wp-total")
             if total is not None:
                 return int(total)
@@ -398,12 +473,21 @@ def main() -> None:
 
                                 log(f"Checked: recordsTotal={cur}  (last={last})")
 
+                                detailed = False
+                                if last is not None:
+                                    try:
+                                        detailed = product_changes(page, webhook, state_file, last, cur)
+                                    except Exception as pe:  # never blocks the count alert
+                                        log(f"products check error: {str(pe)[:200]}")
+                                    touch()
+
                                 if last is None:
                                     last = cur
                                     save_last_count(state_file, last)
                                     log(f"Initialized last_count={last}")
                                 elif cur != last:
-                                    discord_alert(webhook, f"@everyone ✅ Product count changed: {last} → {cur}")
+                                    if not detailed:
+                                        discord_alert(webhook, f"@everyone ✅ Product count changed: {last} → {cur}")
                                     last = cur
                                     save_last_count(state_file, last)
                                     log(f"Changed -> {last}")
