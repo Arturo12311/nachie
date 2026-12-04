@@ -236,7 +236,12 @@ def _get_json(page, url: str):
 def _collect(found: dict, data) -> None:
     for it in (data or {}).get("products") or []:
         if isinstance(it, dict) and it.get("id") is not None:
-            found[str(it["id"])] = {"name": " ".join(str(it.get("name") or "").split()), "sku": str(it.get("sku") or "")}
+            try:
+                price = float(it.get("price"))
+                price = price if price > 0 else None
+            except (TypeError, ValueError):
+                price = None
+            found[str(it["id"])] = {"name": " ".join(str(it.get("name") or "").split()), "sku": str(it.get("sku") or ""), "price": price}
 
 
 def fetch_all_products(page, expected_total: int):
@@ -268,6 +273,13 @@ def fetch_all_products(page, expected_total: int):
     return None
 
 
+def _money(p: dict, was: bool = False) -> str:
+    v = p.get("price")
+    if not isinstance(v, (int, float)):
+        return ""
+    return f" — {'was ' if was else ''}${v:,.2f}"
+
+
 def product_changes(page, webhook: str, state_file: str, last, cur: int) -> bool:
     """Posts which products were added / removed. True if it sent the alert (so the plain count alert is skipped)."""
     new = fetch_all_products(page, cur)
@@ -282,6 +294,7 @@ def product_changes(page, webhook: str, state_file: str, last, cur: int) -> bool
     added = sorted((new[k] for k in new if k not in old), key=lambda p: p["name"])
     removed = sorted((old[k] for k in old if k not in new), key=lambda p: p["name"])
     if not added and not removed:
+        save_state(state_file, products=new)  # keeps stored prices current
         log(f"products: {len(new)} tracked, no change")
         return False
     bits = ([f"{len(added)} added"] if added else []) + ([f"{len(removed)} removed"] if removed else [])
@@ -289,7 +302,7 @@ def product_changes(page, webhook: str, state_file: str, last, cur: int) -> bool
     lines = [f"@everyone {'🟢' if added else '🔴'} Echo — {', '.join(bits)} ({count})"]
     for title, items in (("Added", added), ("Removed", removed)):
         if items:
-            lines += ["", title] + [f"• {p['name']}" for p in items[:15]]
+            lines += ["", title] + [f"• {p['name']}{_money(p, title == 'Removed')}" for p in items[:15]]
             if len(items) > 15:
                 lines.append(f"…and {len(items) - 15} more")
     discord_alert(webhook, "\n".join(lines)[:1900])
